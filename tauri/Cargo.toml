@@ -1,0 +1,9 @@
+[package]
+name = "thoon-tauri"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri v2 updater endpoint and Crash Guard panic hook helpers for Thoon."
+license = "MIT"
+
+[dependencies]
+thoon-sdk = { path = "../core" }

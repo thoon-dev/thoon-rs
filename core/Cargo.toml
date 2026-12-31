@@ -1,0 +1,10 @@
+[package]
+name = "thoon-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal zero-dependency Thoon update, changelog, and Crash Guard SDK for Rust."
+license = "MIT"
+
+[lib]
+name = "thoon_sdk"
+path = "src/lib.rs"
