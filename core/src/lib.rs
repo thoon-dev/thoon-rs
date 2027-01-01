@@ -219,6 +219,7 @@ pub struct Release {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum UpdateCheck {
     UpToDate {
         skew: Option<Skew>,
@@ -480,7 +481,7 @@ impl<T: HttpTransport> ThoonClient<T> {
             if next_origin != cur_origin {
                 strip_sensitive_headers(&mut req.headers);
             }
-            if matches!(res.status, 301 | 302 | 303) && req.method.eq_ignore_ascii_case("POST") {
+            if matches!(res.status, 301..=303) && req.method.eq_ignore_ascii_case("POST") {
                 req.method = "GET".to_string();
                 req.body = None;
                 req.headers.retain(|(k, _)| {
