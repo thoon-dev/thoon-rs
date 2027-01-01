@@ -2,7 +2,7 @@
 name = "thoon-tauri"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.78"
 description = "Tauri v2 updater endpoint and Crash Guard panic hook helpers for Thoon."
 license = "MIT"
 repository = "https://github.com/thoon-dev/thoon-rs"
@@ -11,4 +11,4 @@ keywords = ["tauri", "updater", "auto-update", "crash-reporting"]
 categories = ["api-bindings", "development-tools"]
 
 [dependencies]
-thoon-sdk = { path = "../core" }
+thoon-sdk = { version = "0.1.0", path = "../core" }

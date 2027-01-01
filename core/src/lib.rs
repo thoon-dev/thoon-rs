@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.thoon.dev";
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -19,6 +19,9 @@ pub const DEFAULT_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CRASH_HOOK_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_JSON_BYTES: usize = 1 << 20;
+pub const MAX_ETAG_CACHE_ENTRIES: usize = 64;
+pub const MAX_CRASH_MESSAGE_BYTES: usize = 2 * 1024;
+pub const MAX_CRASH_STACK_BYTES: usize = 16 * 1024;
 
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -65,7 +68,11 @@ pub enum ThoonError {
     TooManyRedirects,
     RedirectBlocked(String),
     Transport(String),
-    HttpStatus { status: u16, body: String },
+    HttpStatus {
+        status: u16,
+        body: String,
+        retry_after_secs: Option<u64>,
+    },
     InvalidResponse(String),
     ChecksumMismatch { expected: String, actual: String },
     PayloadTooLarge { max_bytes: usize, actual_bytes: usize },
@@ -81,7 +88,16 @@ impl fmt::Display for ThoonError {
             Self::TooManyRedirects => write!(f, "exceeded maximum redirect limit ({MAX_REDIRECTS})"),
             Self::RedirectBlocked(msg) => write!(f, "redirect blocked: {msg}"),
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
-            Self::HttpStatus { status, body } => write!(f, "http {status}: {body}"),
+            Self::HttpStatus {
+                status,
+                body,
+                retry_after_secs: Some(secs),
+            } => write!(f, "http {status} (retry after {secs}s): {body}"),
+            Self::HttpStatus {
+                status,
+                body,
+                retry_after_secs: None,
+            } => write!(f, "http {status}: {body}"),
             Self::InvalidResponse(msg) => write!(f, "invalid response: {msg}"),
             Self::ChecksumMismatch { expected, actual } => {
                 write!(f, "sha256 mismatch: expected {expected}, got {actual}")
@@ -307,10 +323,48 @@ impl CrashReport {
     }
 }
 
+struct EtagCacheEntry {
+    etag: String,
+    release: Option<Release>,
+}
+
+#[derive(Default)]
+struct EtagCache {
+    entries: Vec<(String, EtagCacheEntry)>,
+}
+
+impl EtagCache {
+    fn get(&self, url: &str) -> Option<&EtagCacheEntry> {
+        self.entries.iter().find(|(k, _)| k == url).map(|(_, v)| v)
+    }
+
+    fn get_etag(&self, url: &str) -> Option<String> {
+        self.get(url).map(|e| e.etag.clone())
+    }
+
+    fn insert(&mut self, url: String, etag: String, release: Option<Release>) {
+        let etag = etag.trim().to_string();
+        if etag.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &url) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= MAX_ETAG_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((url, EtagCacheEntry { etag, release }));
+    }
+
+    fn invalidate(&mut self, url: &str) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == url) {
+            self.entries.remove(pos);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClientState {
-    feed_etag: Option<String>,
-    changelog_etag: Option<String>,
+    etag_cache: EtagCache,
     telemetry_disabled: bool,
 }
 
@@ -469,8 +523,15 @@ impl<T: HttpTransport> ThoonClient<T> {
                 return Ok(res);
             };
             let next_url = resolve_redirect_url(&req.url, location)?;
+            if !is_trusted_url(&next_url) {
+                return Err(ThoonError::RedirectBlocked(format!(
+                    "untrusted redirect target: {next_url}"
+                )));
+            }
             let Some(next_origin) = parse_url_origin(&next_url) else {
-                return Err(ThoonError::RedirectBlocked(format!("invalid redirect target: {next_url}")));
+                return Err(ThoonError::RedirectBlocked(format!(
+                    "invalid redirect target: {next_url}"
+                )));
             };
             let Some(cur_origin) = parse_url_origin(&req.url) else {
                 return Err(ThoonError::RedirectBlocked(format!("invalid source URL: {}", req.url)));
@@ -521,31 +582,58 @@ impl<T: HttpTransport> ThoonClient<T> {
             "X-Thoon-Client-Version".to_string(),
             self.options.current_version.clone(),
         ));
+        let cached = lock_unpoison(&self.state)
+            .etag_cache
+            .get(&url)
+            .map(|e| (e.etag.clone(), e.release.clone()));
         let etag = opts
             .if_none_match
-            .clone()
-            .or_else(|| lock_unpoison(&self.state).feed_etag.clone());
-        if let Some(tag) = etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| cached.as_ref().map(|(tag, _)| tag.clone()));
+        if let Some(tag) = etag.as_deref() {
             headers.push(("If-None-Match".to_string(), tag.to_string()));
         }
 
         let req = HttpRequest {
             method: "GET".to_string(),
-            url,
+            url: url.clone(),
             headers,
             body: None,
             timeout: Some(self.metadata_timeout),
         };
         let res = self.execute_with_redirects(req)?;
         let skew = read_skew(&res);
-        let resp_etag = res.header("ETag").map(ToString::to_string);
+        let resp_etag = res
+            .header("ETag")
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         match res.status {
             204 => Ok(UpdateCheck::UpToDate { skew }),
-            304 => Ok(UpdateCheck::NotModified {
-                etag: resp_etag.or(etag),
-                skew,
-            }),
+            304 => {
+                if let Some((ref cached_tag, ref cached_release)) = cached {
+                    let effective = resp_etag.as_deref().or(etag.as_deref());
+                    if effective != Some(cached_tag.as_str()) {
+                        let mut state = lock_unpoison(&self.state);
+                        if let Some(ref tag) = resp_etag {
+                            state.etag_cache.insert(url, tag.clone(), None);
+                        } else {
+                            state.etag_cache.invalidate(&url);
+                        }
+                    } else if let (None, Some(ref tag)) = (cached_release, &resp_etag) {
+                        lock_unpoison(&self.state)
+                            .etag_cache
+                            .insert(url, tag.clone(), None);
+                    }
+                }
+                Ok(UpdateCheck::NotModified {
+                    etag: resp_etag.or(etag),
+                    skew,
+                })
+            }
             426 => {
                 let text = read_bounded_utf8(&res.body)?;
                 let (minimum_version, latest_version, notes) = parse_manual_update(&text);
@@ -559,9 +647,18 @@ impl<T: HttpTransport> ThoonClient<T> {
             200..=299 => {
                 let text = read_bounded_utf8(&res.body)?;
                 let release = parse_release(&text)?;
-                let asset = select_asset(&release.assets, &self.platform, &self.arch).cloned();
+                let asset = select_asset_for(
+                    &release.assets,
+                    &self.platform,
+                    &self.arch,
+                    opts.component.as_deref(),
+                    opts.variant.as_deref(),
+                )
+                .cloned();
                 if let Some(ref tag) = resp_etag {
-                    lock_unpoison(&self.state).feed_etag = Some(tag.clone());
+                    lock_unpoison(&self.state)
+                        .etag_cache
+                        .insert(url, tag.clone(), Some(release.clone()));
                 }
                 Ok(UpdateCheck::Available {
                     release,
@@ -570,10 +667,7 @@ impl<T: HttpTransport> ThoonClient<T> {
                     skew,
                 })
             }
-            status => Err(ThoonError::HttpStatus {
-                status,
-                body: String::from_utf8_lossy(&res.body).to_string(),
-            }),
+            _ => Err(http_status_error(&res)),
         }
     }
 
@@ -602,10 +696,7 @@ impl<T: HttpTransport> ThoonClient<T> {
         };
         let res = self.execute_with_redirects(req)?;
         if !(200..=299).contains(&res.status) {
-            return Err(ThoonError::HttpStatus {
-                status: res.status,
-                body: String::from_utf8_lossy(&res.body).to_string(),
-            });
+            return Err(http_status_error(&res));
         }
 
         let mut hasher = sha256::Sha256::new();
@@ -690,19 +781,7 @@ impl<T: HttpTransport> ThoonClient<T> {
         }
         body.push('}');
 
-        let res = self.post_report("boot-ok", body)?;
-        if res.status == 202 {
-            let is_zero = std::str::from_utf8(&res.body)
-                .ok()
-                .and_then(|text| json::parse(text).ok())
-                .is_some_and(|val| {
-                    val.get("accepted").and_then(json::Value::as_bool) == Some(false)
-                        && val.get_str("reason") == Some("zero_telemetry")
-                });
-            if is_zero {
-                lock_unpoison(&self.state).telemetry_disabled = true;
-            }
-        }
+        let _ = self.post_report("boot-ok", body)?;
         Ok(())
     }
 
@@ -710,6 +789,8 @@ impl<T: HttpTransport> ThoonClient<T> {
         if lock_unpoison(&self.state).telemetry_disabled {
             return Ok(());
         }
+        let scrubbed_message = scrub_pii(&report.message);
+        let message = truncate_utf8(&scrubbed_message, MAX_CRASH_MESSAGE_BYTES);
         let mut body = format!(
             "{{\"version\":\"{}\",\"channel\":\"{}\",\"platform\":\"{}\",\"arch\":\"{}\",\"errorType\":\"{}\",\"message\":\"{}\"",
             json::escape(&self.options.current_version),
@@ -717,23 +798,23 @@ impl<T: HttpTransport> ThoonClient<T> {
             json::escape(&self.platform),
             json::escape(&self.arch),
             json::escape(&report.error_type),
-            json::escape(&report.message),
+            json::escape(message),
         );
         if let Some(sig) = report.signature.as_deref().filter(|s| !s.is_empty()) {
-            body.push_str(&format!(",\"signature\":\"{}\"", json::escape(sig)));
+            let scrubbed_sig = scrub_pii(sig);
+            body.push_str(&format!(",\"signature\":\"{}\"", json::escape(&scrubbed_sig)));
         }
         if let Some(stack) = report.stack.as_deref().filter(|s| !s.is_empty()) {
-            body.push_str(&format!(",\"stack\":\"{}\"", json::escape(stack)));
+            let scrubbed_stack = scrub_pii(stack);
+            let capped_stack = truncate_utf8(&scrubbed_stack, MAX_CRASH_STACK_BYTES);
+            body.push_str(&format!(",\"stack\":\"{}\"", json::escape(capped_stack)));
         }
         if let Some(fmt) = report.format.as_deref().filter(|s| !s.is_empty()) {
             body.push_str(&format!(",\"format\":\"{}\"", json::escape(fmt)));
         }
         body.push('}');
 
-        let res = self.post_report("", body)?;
-        if res.status == 204 {
-            lock_unpoison(&self.state).telemetry_disabled = true;
-        }
+        let _ = self.post_report("", body)?;
         Ok(())
     }
 
@@ -757,24 +838,31 @@ impl<T: HttpTransport> ThoonClient<T> {
     }
 
     pub fn changelog(&self, opts: &ChangelogOptions) -> Result<ChangelogPage, ThoonError> {
+        let url = self.changelog_url(opts);
         let mut headers = self.auth_headers(true);
         let etag = opts
             .if_none_match
-            .clone()
-            .or_else(|| lock_unpoison(&self.state).changelog_etag.clone());
-        if let Some(tag) = etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| lock_unpoison(&self.state).etag_cache.get_etag(&url));
+        if let Some(tag) = etag.as_deref() {
             headers.push(("If-None-Match".to_string(), tag.to_string()));
         }
 
         let req = HttpRequest {
             method: "GET".to_string(),
-            url: self.changelog_url(opts),
+            url: url.clone(),
             headers,
             body: None,
             timeout: Some(self.metadata_timeout),
         };
         let res = self.execute_with_redirects(req)?;
-        let resp_etag = res.header("ETag").map(ToString::to_string);
+        let resp_etag = res
+            .header("ETag")
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         if res.status == 304 {
             return Ok(ChangelogPage {
@@ -787,16 +875,15 @@ impl<T: HttpTransport> ThoonClient<T> {
             });
         }
         if !(200..=299).contains(&res.status) {
-            return Err(ThoonError::HttpStatus {
-                status: res.status,
-                body: String::from_utf8_lossy(&res.body).to_string(),
-            });
+            return Err(http_status_error(&res));
         }
 
         let text = read_bounded_utf8(&res.body)?;
         let mut page = parse_changelog(&text)?;
         if let Some(ref tag) = resp_etag {
-            lock_unpoison(&self.state).changelog_etag = Some(tag.clone());
+            lock_unpoison(&self.state)
+                .etag_cache
+                .insert(url, tag.clone(), None);
         }
         page.etag = resp_etag;
         Ok(page)
@@ -836,12 +923,21 @@ impl<T: HttpTransport> ThoonClient<T> {
         };
         let res = self.execute_with_redirects(req)?;
         if (200..=299).contains(&res.status) {
+            let is_zero_telemetry = res.status == 204
+                || (res.status == 202
+                    && std::str::from_utf8(&res.body)
+                        .ok()
+                        .and_then(|text| json::parse(text).ok())
+                        .is_some_and(|val| {
+                            val.get("accepted").and_then(json::Value::as_bool) == Some(false)
+                                && val.get_str("reason") == Some("zero_telemetry")
+                        }));
+            if is_zero_telemetry {
+                lock_unpoison(&self.state).telemetry_disabled = true;
+            }
             Ok(res)
         } else {
-            Err(ThoonError::HttpStatus {
-                status: res.status,
-                body: String::from_utf8_lossy(&res.body).to_string(),
-            })
+            Err(http_status_error(&res))
         }
     }
 }
@@ -883,7 +979,7 @@ pub fn is_trusted_url(url: &str) -> bool {
         return false;
     }
     if scheme.eq_ignore_ascii_case("https") {
-        return true;
+        return !extract_host(authority).is_empty();
     }
     if scheme.eq_ignore_ascii_case("http") {
         let host = extract_host(authority).to_ascii_lowercase();
@@ -906,7 +1002,10 @@ fn parse_url_origin(url: &str) -> Option<UrlOrigin> {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_port = authority;
     let (host, port_opt) = if let Some(after_open) = host_port.strip_prefix('[') {
         let (ipv6, tail) = after_open.split_once(']')?;
         let port = if let Some(p) = tail.strip_prefix(':') {
@@ -965,6 +1064,13 @@ fn resolve_redirect_url(base: &str, location: &str) -> Result<String, ThoonError
     }
     if loc.starts_with('/') {
         return Ok(format!("{origin}{loc}"));
+    }
+    if loc.starts_with('?') {
+        let path = rest[authority_end..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        return Ok(format!("{origin}{path}{loc}"));
     }
     let path = &rest[authority_end..];
     let dir = path
@@ -1038,28 +1144,57 @@ pub fn normalize_arch(arch: &str) -> String {
 }
 
 pub fn select_asset<'a>(assets: &'a [Asset], platform: &str, arch: &str) -> Option<&'a Asset> {
+    select_asset_for(assets, platform, arch, None, None)
+}
+
+pub fn select_asset_for<'a>(
+    assets: &'a [Asset],
+    platform: &str,
+    arch: &str,
+    component: Option<&str>,
+    variant: Option<&str>,
+) -> Option<&'a Asset> {
     let target_platform = normalize_platform(platform);
     let target_arch = normalize_arch(arch);
-    let pick = |component: &str| {
+    let req_component = component.map(str::trim).filter(|s| !s.is_empty());
+    let req_variant = variant.map(str::trim).filter(|s| !s.is_empty());
+
+    let pick = |comp: &str, var: Option<&str>| {
+        let matches_base = |a: &&Asset| {
+            let ap = normalize_platform(&a.platform);
+            a.kind == "full"
+                && a.component.eq_ignore_ascii_case(comp)
+                && match var {
+                    Some(v) => a.variant.eq_ignore_ascii_case(v),
+                    None => true,
+                }
+                && (ap == target_platform || ap == "any")
+        };
         assets
             .iter()
-            .filter(|a| a.kind == "full" && a.component == component)
-            .filter(|a| {
-                let ap = normalize_platform(&a.platform);
-                ap == target_platform || ap == "any"
-            })
+            .filter(matches_base)
             .find(|a| normalize_arch(&a.arch) == target_arch)
             .or_else(|| {
-                assets.iter().find(|a| {
-                    let ap = normalize_platform(&a.platform);
-                    a.kind == "full"
-                        && a.component == component
-                        && (ap == target_platform || ap == "any")
-                        && normalize_arch(&a.arch) == "universal"
-                })
+                assets
+                    .iter()
+                    .filter(matches_base)
+                    .find(|a| normalize_arch(&a.arch) == "universal")
             })
     };
-    pick("main").or_else(|| pick("cli"))
+
+    let pick_component = |comp: &str| {
+        if let Some(v) = req_variant {
+            pick(comp, Some(v))
+        } else {
+            pick(comp, Some("default")).or_else(|| pick(comp, None))
+        }
+    };
+
+    if let Some(c) = req_component {
+        pick_component(c)
+    } else {
+        pick_component("main").or_else(|| pick_component("cli"))
+    }
 }
 
 pub fn percent_encode(input: &str) -> String {
@@ -1075,10 +1210,19 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+fn first_token_header(res: &HttpResponse, name: &str) -> Option<String> {
+    res.header(name)?
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 fn read_skew(res: &HttpResponse) -> Option<Skew> {
-    let min_version = res.header("X-Thoon-Min-Version").map(ToString::to_string);
-    let status = res.header("X-Thoon-Skew-Status").map(ToString::to_string);
-    let offered = res.header("X-Thoon-Offered").map(|v| v.trim() == "1");
+    let min_version = first_token_header(res, "X-Thoon-Min-Version");
+    let status = first_token_header(res, "X-Thoon-Skew-Status");
+    let offered = first_token_header(res, "X-Thoon-Offered").map(|v| v == "1");
     if min_version.is_none() && status.is_none() && offered.is_none() {
         None
     } else {
@@ -1088,6 +1232,305 @@ fn read_skew(res: &HttpResponse) -> Option<Skew> {
             offered,
         })
     }
+}
+
+fn http_status_error(res: &HttpResponse) -> ThoonError {
+    let retry_after_secs = res.header("Retry-After").and_then(parse_retry_after);
+    ThoonError::HttpStatus {
+        status: res.status,
+        body: String::from_utf8_lossy(&res.body).to_string(),
+        retry_after_secs,
+    }
+}
+
+fn parse_retry_after(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok();
+    }
+    let target_secs = parse_http_date(trimmed)?;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(target_secs.saturating_sub(now_secs))
+}
+
+fn parse_http_date(value: &str) -> Option<u64> {
+    // Supports RFC 9110 HTTP-date formats:
+    // 1. IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    // 2. RFC 850:     "Sunday, 06-Nov-94 08:49:37 GMT"
+    // 3. asctime:     "Sun Nov  6 08:49:37 1994"
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let (day, month, year, hms) = match parts.as_slice() {
+        [_, day_s, mon_s, year_s, hms_s, tz]
+            if tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC") =>
+        {
+            (
+                day_s.parse::<u32>().ok()?,
+                parse_month(mon_s)?,
+                year_s.parse::<i64>().ok()?,
+                *hms_s,
+            )
+        }
+        [_, date_s, hms_s, tz]
+            if tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC") =>
+        {
+            let mut it = date_s.split('-');
+            let day = it.next()?.parse::<u32>().ok()?;
+            let month = parse_month(it.next()?)?;
+            let yy = it.next()?.parse::<i64>().ok()?;
+            if it.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (day, month, year, *hms_s)
+        }
+        [_, mon_s, day_s, hms_s, year_s] => (
+            day_s.parse::<u32>().ok()?,
+            parse_month(mon_s)?,
+            year_s.parse::<i64>().ok()?,
+            *hms_s,
+        ),
+        _ => return None,
+    };
+
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut t = hms.split(':');
+    let hour = t.next()?.parse::<u64>().ok()?;
+    let min = t.next()?.parse::<u64>().ok()?;
+    let sec = t.next()?.parse::<u64>().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    if s.len() != 3 {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Scrubs common PII patterns (home directory paths, `Bearer` tokens, and email addresses)
+/// from crash report strings before transmission.
+pub fn scrub_pii(input: &str) -> String {
+    let pass1 = scrub_home_paths(input);
+    let pass2 = scrub_bearer_tokens(&pass1);
+    scrub_emails(&pass2)
+}
+
+fn is_path_segment_end(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'}' | b','
+            | b':' | b';' | b'>' | b'<'
+    )
+}
+
+fn scrub_home_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut copy_from = 0;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/Users/") || bytes[i..].starts_with(b"/home/") {
+            let prefix_len = if bytes[i..].starts_with(b"/Users/") { 7 } else { 6 };
+            let seg_start = i + prefix_len;
+            let mut seg_end = seg_start;
+            while seg_end < bytes.len() && !is_path_segment_end(bytes[seg_end]) {
+                seg_end += 1;
+            }
+            if seg_end > seg_start {
+                out.push_str(&input[copy_from..seg_start]);
+                out.push_str("[redacted]");
+                i = seg_end;
+                copy_from = seg_end;
+                continue;
+            }
+        } else if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && matches!(bytes[i + 8], b'\\' | b'/')
+        {
+            let seg_start = i + 9;
+            let mut seg_end = seg_start;
+            while seg_end < bytes.len() && !is_path_segment_end(bytes[seg_end]) {
+                seg_end += 1;
+            }
+            if seg_end > seg_start {
+                out.push_str(&input[copy_from..seg_start]);
+                out.push_str("[redacted]");
+                i = seg_end;
+                copy_from = seg_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut copy_from = 0;
+
+    while i + 7 <= bytes.len() {
+        let boundary_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary_ok && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") && matches!(bytes[i + 6], b' ' | b'\t') {
+            let mut tok_start = i + 6;
+            while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            let mut tok_end = tok_start;
+            while tok_end < bytes.len()
+                && !matches!(
+                    bytes[tok_end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
+            {
+                tok_end += 1;
+            }
+            if tok_end > tok_start {
+                out.push_str(&input[copy_from..tok_start]);
+                out.push_str("[redacted]");
+                i = tok_end;
+                copy_from = tok_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn is_valid_email_domain(domain: &str) -> bool {
+    let mut labels = domain.split('.');
+    let mut count = 0usize;
+    let mut last = "";
+    for label in &mut labels {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        count += 1;
+        last = label;
+    }
+    count >= 2 && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut local_start = i;
+            while local_start > copy_from && is_email_local_byte(bytes[local_start - 1]) {
+                local_start -= 1;
+            }
+            while local_start < i && bytes[local_start] == b'.' {
+                local_start += 1;
+            }
+            let mut domain_end = i + 1;
+            while domain_end < bytes.len() && is_email_domain_byte(bytes[domain_end]) {
+                domain_end += 1;
+            }
+            while domain_end > i + 1 && matches!(bytes[domain_end - 1], b'.' | b'-') {
+                domain_end -= 1;
+            }
+            if local_start < i && domain_end > i + 1 {
+                let domain = &input[i + 1..domain_end];
+                if is_valid_email_domain(domain) {
+                    out.push_str(&input[copy_from..local_start]);
+                    out.push_str("[redacted-email]");
+                    copy_from = domain_end;
+                    i = domain_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn parse_manual_update(body: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -1221,4 +1664,85 @@ where
 #[doc(hidden)]
 pub fn reset_panic_hook_guard() {
     PANIC_HOOK_INSTALLED.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct FnTransport<F>(F);
+    impl<F: Fn(&HttpRequest) -> HttpResponse + Send + Sync> HttpTransport for FnTransport<F> {
+        fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, ThoonError> {
+            Ok((self.0)(request))
+        }
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_authorization_and_cookie() {
+        let seen = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+        let seen_clone = seen.clone();
+        let client = ThoonClient::new(
+            ClientOptions::new("acme", "app", "1.0.0"),
+            FnTransport(move |req: &HttpRequest| {
+                seen_clone.lock().unwrap().push(req.clone());
+                if req.url.starts_with("https://api.thoon.dev/") {
+                    HttpResponse {
+                        status: 302,
+                        headers: vec![("Location".into(), "https://cdn.example.com/target".into())],
+                        body: vec![],
+                    }
+                } else {
+                    HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: b"ok".to_vec(),
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "https://api.thoon.dev/start".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer secret-tok".into()),
+                ("Cookie".into(), "sid=abc123".into()),
+                ("X-License-Key".into(), "lic-1".into()),
+                ("X-Device-Id".into(), "dev-1".into()),
+                ("Accept".into(), "application/json".into()),
+            ],
+            body: None,
+            timeout: None,
+        };
+
+        let res = client.execute_with_redirects(req).unwrap();
+        assert_eq!(res.status, 200);
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let redirected_headers = &recorded[1].headers;
+        assert!(!redirected_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")));
+        assert!(!redirected_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Cookie")));
+        assert!(!redirected_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("X-License-Key")));
+        assert!(!redirected_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("X-Device-Id")));
+        assert!(redirected_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Accept") && v == "application/json"));
+    }
+
+    #[test]
+    fn parse_url_origin_rejects_userinfo() {
+        assert!(parse_url_origin("https://user:pass@api.thoon.dev/path").is_none());
+        assert!(parse_url_origin("https://user@api.thoon.dev/path").is_none());
+        assert!(parse_url_origin("https://api.thoon.dev/path").is_some());
+    }
 }

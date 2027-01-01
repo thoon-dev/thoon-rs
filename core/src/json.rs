@@ -36,8 +36,15 @@ impl Value {
     }
 
     pub fn as_u64(&self) -> Option<u64> {
+        // 2^64 is exactly representable in f64; any finite f64 strictly less than 2^64
+        // and >= 0.0 with fract() == 0.0 converts to u64 without saturating.
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
         match self {
-            Self::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            Self::Number(n)
+                if n.is_finite() && *n >= 0.0 && *n < TWO_POW_64 && n.fract() == 0.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -161,6 +168,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Vec<Value>, ParseError> {
+        if depth > MAX_DEPTH {
+            return Err(self.err("nesting depth exceeded"));
+        }
         self.pos += 1; // '['
         self.skip_ws();
         let mut items = Vec::new();
@@ -180,6 +190,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<BTreeMap<String, Value>, ParseError> {
+        if depth > MAX_DEPTH {
+            return Err(self.err("nesting depth exceeded"));
+        }
         self.pos += 1; // '{'
         self.skip_ws();
         let mut map = BTreeMap::new();
@@ -375,5 +388,41 @@ mod tests {
         assert!(parse(r#"{"a":"\uD800"}"#).is_err());
         assert!(parse(r#"{"a":01}"#).is_err());
         assert!(parse(r#"[1,]"#).is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let ok_arrays = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse(&ok_arrays).is_ok());
+
+        let deep_empty_arrays = format!("{}{}", "[".repeat(65), "]".repeat(65));
+        assert!(parse(&deep_empty_arrays).is_err());
+
+        let deep_arrays_with_val = format!("{}1{}", "[".repeat(65), "]".repeat(65));
+        assert!(parse(&deep_arrays_with_val).is_err());
+
+        let deep_objects = format!("{}{}", "{\"a\":".repeat(65), "}".repeat(65));
+        assert!(parse(&deep_objects).is_err());
+    }
+
+    #[test]
+    fn rejects_float_overflow_and_u64_saturation() {
+        assert!(parse("1e309").is_err());
+        assert!(parse("-1e309").is_err());
+
+        let huge = parse("1e20").unwrap();
+        assert_eq!(huge.as_u64(), None);
+
+        let two_pow_64 = parse("18446744073709551616").unwrap();
+        assert_eq!(two_pow_64.as_u64(), None);
+
+        let neg = parse("-1").unwrap();
+        assert_eq!(neg.as_u64(), None);
+
+        let frac = parse("42.5").unwrap();
+        assert_eq!(frac.as_u64(), None);
+
+        let valid = parse("9007199254740991").unwrap();
+        assert_eq!(valid.as_u64(), Some(9_007_199_254_740_991));
     }
 }
