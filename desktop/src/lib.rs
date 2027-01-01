@@ -3,8 +3,12 @@
 //!
 //! Zero external dependencies outside `thoon-sdk`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use thoon_sdk::{CrashReport, HttpTransport, ThoonClient, ThoonError, UpdateCheck};
+use thoon_sdk::{
+    lock_unpoison, CrashReport, HttpTransport, ReportStartOptions, ThoonClient, ThoonError,
+    UpdateCheck,
+};
 
 /// Framework tag recorded in crash signatures so reports from different Rust
 /// desktop shells stay easy to group.
@@ -38,13 +42,13 @@ impl DesktopFramework {
 pub struct DesktopLifecycle<T: HttpTransport> {
     client: Arc<ThoonClient<T>>,
     framework: DesktopFramework,
+    started: AtomicBool,
+    stopped: AtomicBool,
     state: Mutex<LifecycleState>,
 }
 
 #[derive(Debug, Default)]
 struct LifecycleState {
-    started: bool,
-    stopped: bool,
     last_check: Option<UpdateCheck>,
 }
 
@@ -53,6 +57,8 @@ impl<T: HttpTransport + 'static> DesktopLifecycle<T> {
         Self {
             client,
             framework,
+            started: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             state: Mutex::new(LifecycleState::default()),
         }
     }
@@ -66,71 +72,84 @@ impl<T: HttpTransport + 'static> DesktopLifecycle<T> {
     }
 
     /// Reports a successful app boot (`boot-ok`) once per lifecycle instance.
+    /// Concurrent callers are serialized atomically via `compare_exchange`.
     pub fn on_startup(&self) -> Result<(), ThoonError> {
+        self.on_startup_with(&ReportStartOptions::default())
+    }
+
+    pub fn on_startup_with(&self, opts: &ReportStartOptions) -> Result<(), ThoonError> {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            let state = self.state.lock().unwrap();
-            if state.started {
-                return Ok(());
-            }
+            return Ok(());
         }
-        self.client.report_start()?;
-        self.state.lock().unwrap().started = true;
+        if let Err(err) = self.client.report_start_with(opts) {
+            self.started.store(false, Ordering::Release);
+            return Err(err);
+        }
         Ok(())
     }
 
     /// Marks the app as cleanly shut down.
     pub fn on_shutdown(&self) {
-        self.state.lock().unwrap().stopped = true;
+        self.stopped.store(true, Ordering::Release);
     }
 
     pub fn is_started(&self) -> bool {
-        self.state.lock().unwrap().started
+        self.started.load(Ordering::Acquire)
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.state.lock().unwrap().stopped
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Checks for updates and caches the latest result for UI frameworks (e.g. egui/Iced
     /// immediate/update loops or Slint callbacks) to read without blocking rendering.
     pub fn check_for_updates(&self) -> Result<UpdateCheck, ThoonError> {
         let result = self.client.check_update()?;
-        self.state.lock().unwrap().last_check = Some(result.clone());
+        lock_unpoison(&self.state).last_check = Some(result.clone());
         Ok(result)
     }
 
     pub fn last_update_check(&self) -> Option<UpdateCheck> {
-        self.state.lock().unwrap().last_check.clone()
+        lock_unpoison(&self.state).last_check.clone()
     }
 
     /// Reports a non-panic error (e.g. I/O failure or fatal UI error) scoped to the framework.
-    pub fn report_error(&self, error_type: &str, message: &str, location: &str) -> Result<(), ThoonError> {
+    pub fn report_error(
+        &self,
+        error_type: &str,
+        message: &str,
+        location: &str,
+    ) -> Result<(), ThoonError> {
         let fw = self.framework.as_str();
         self.client.report_crash(&CrashReport {
             error_type: error_type.to_string(),
             message: message.to_string(),
-            signature: format!("{fw}:{location}"),
+            signature: Some(format!("{fw}:{location}")),
+            stack: None,
+            format: None,
         })
     }
 
     /// Installs a panic hook tagged with the desktop framework name.
-    pub fn install_panic_hook(&self) {
+    pub fn install_panic_hook(&self) -> bool {
         let client = self.client.clone();
         let fw = self.framework.as_str();
         thoon_sdk::install_panic_hook(move |mut report| {
             report.error_type = format!("{fw}_panic");
-            report.signature = format!("{fw}:{}", report.signature);
+            let sig = report.signature.unwrap_or_else(|| "panic".to_string());
+            report.signature = Some(format!("{fw}:{sig}"));
             let _ = client.report_crash(&report);
-        });
+        })
     }
 }
 
 /// Runs a CLI or desktop entry closure under Crash Guard: reports startup on boot,
 /// installs a panic hook, and forwards returned `Err` values as crash reports.
-pub fn run_guarded<T, F, R>(
-    lifecycle: &DesktopLifecycle<T>,
-    entry: F,
-) -> Result<R, String>
+pub fn run_guarded<T, F, R>(lifecycle: &DesktopLifecycle<T>, entry: F) -> Result<R, String>
 where
     T: HttpTransport + 'static,
     F: FnOnce() -> Result<R, String>,

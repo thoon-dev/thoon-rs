@@ -2,8 +2,13 @@
 name = "thoon-sdk"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.70"
 description = "Minimal zero-dependency Thoon update, changelog, and Crash Guard SDK for Rust."
 license = "MIT"
+repository = "https://github.com/thoon-dev/thoon-rs"
+readme = "README.md"
+keywords = ["updater", "auto-update", "crash-reporting", "telemetry", "desktop"]
+categories = ["api-bindings", "development-tools"]
 
 [lib]
 name = "thoon_sdk"

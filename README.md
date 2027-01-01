@@ -1,57 +1,62 @@
 # Thoon SDK for Rust
 
-Update checks, verified downloads and Crash Guard reports for Rust apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev). The crates have no dependencies outside this repository.
+Update checks, verified downloads, changelogs, and Crash Guard reports for Rust apps published with [Thoon](https://docs.thoon.dev). The crates have zero external runtime dependencies.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. The crates are not on crates.io yet.
 
 | Crate | For |
 | --- | --- |
-| [`thoon-sdk`](core) | The client, SHA-256 checks and the `HttpTransport` trait |
-| [`thoon-tauri`](tauri) | Tauri v2: updater address, headers and panic hook |
-| [`thoon-desktop`](desktop) | Slint, Iced, egui, Dioxus, GPUI and command-line apps |
+| [`thoon-sdk`](core) | Client, recursive-descent JSON parser, streaming SHA-256, safe redirect loop, and `HttpTransport` trait |
+| [`thoon-tauri`](tauri) | Tauri v2: percent-encoded updater endpoints, headers, and guarded panic hook |
+| [`thoon-desktop`](desktop) | Slint, Iced, egui, Dioxus, GPUI, and command-line lifecycle helpers |
 
 ```toml
 [dependencies]
 thoon-sdk = { git = "https://github.com/thoon-dev/thoon-rs" }
 ```
 
-Bring your own HTTP client, such as `reqwest`, `ureq` or `hyper`, by implementing `HttpTransport`:
+Bring your own HTTP client (`reqwest`, `ureq`, `hyper`, etc.) by implementing `HttpTransport`. Disable automatic redirects in your transport so `ThoonClient` enforces scheme checks, HTTPS-to-HTTP downgrade blocking, and cross-origin header stripping across up to 5 hops.
 
 ```rust
-use thoon_sdk::{ClientOptions, HttpTransport, ThoonClient, ThoonError, UpdateCheck};
+use thoon_sdk::{ChangelogOptions, ClientOptions, HttpTransport, ThoonClient, ThoonError, UpdateCheck};
 
 fn check(transport: impl HttpTransport) -> Result<(), ThoonError> {
     let client = ThoonClient::new(
-        ClientOptions {
-            org: "acme".into(),
-            project: "desktop".into(),
-            channel: "stable".into(),
-            current_version: "1.2.0".into(),
-            platform: None,
-            arch: None,
-            device_id: None,
-            license_key: None,
-            base_url: Some("https://thoon-api.thoon.workers.dev".into()),
-            feed_base_url: None,
-        },
+        ClientOptions::new("acme", "desktop", "1.2.0")
+            .channel("stable")
+            .base_url("https://api.thoon.dev"),
         transport,
     )?;
 
     if let UpdateCheck::Available { release, asset: Some(asset), .. } = client.check_update()? {
-        // Fails if the SHA-256 differs
-        let bytes = client.download_verified(&asset)?;
-        println!("{}: {} bytes", release.version, bytes.len());
+        client.download_verified_to_file(&asset, "/tmp/app-update.bin")?;
+        println!("downloaded {}", release.version);
     }
+
+    let _page = client.changelog(&ChangelogOptions {
+        limit: Some(10),
+        ..Default::default()
+    })?;
     client.report_start()
 }
 ```
 
-`base_url` defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
+## Features
+
+- `ClientOptions::new(org, project, current_version)` fluent builder with trimming, validation, and platform/arch alias normalization.
+- `ETag` / `If-None-Match` / `304 Not Modified` (`UpdateCheck::NotModified`), `X-Thoon-Offered`, and structured `426` (`UpdateCheck::ManualUpdateRequired`).
+- Pre-flight `sha256` validation (strips `sha256:` prefix, requires 64 hex chars) and trusted URL checks (`https://` without userinfo, or loopback `http://localhost` / `127.0.0.1` / `[::1]`).
+- Streaming `Sha256` hasher (no full-payload copy), `download_verified_to<W: Write>`, and atomic `download_verified_to_file`.
+- `changelog(ChangelogOptions { since, limit, cursor, if_none_match }) -> Result<ChangelogPage, ThoonError>`.
+- `report_start_with(ReportStartOptions { campaign, rollback_from_version, reboot_reason })` and `zero_telemetry` auto-disable.
+- Guarded `install_panic_hook` (prevents duplicate hook chaining).
 
 ## Test
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
 
@@ -59,7 +64,7 @@ cargo test --locked
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://thoon-docs.thoon.workers.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 

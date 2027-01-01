@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::thread;
 use thoon_desktop::{run_guarded, DesktopFramework, DesktopLifecycle};
 use thoon_sdk::{
     ClientOptions, HttpRequest, HttpResponse, HttpTransport, ThoonClient, ThoonError, UpdateCheck,
@@ -30,18 +31,10 @@ impl HttpTransport for MockTransport {
 fn make_client(transport: MockTransport) -> Arc<ThoonClient<MockTransport>> {
     Arc::new(
         ThoonClient::new(
-            ClientOptions {
-                org: "acme".into(),
-                project: "studio".into(),
-                channel: "stable".into(),
-                current_version: "0.2.0".into(),
-                platform: Some("linux".into()),
-                arch: Some("x86_64".into()),
-                device_id: Some("dev-99".into()),
-                license_key: None,
-                base_url: None,
-                feed_base_url: None,
-            },
+            ClientOptions::new("acme", "studio", "0.2.0")
+                .platform("linux")
+                .arch("x86_64")
+                .device_id("dev-99"),
             transport,
         )
         .unwrap(),
@@ -49,13 +42,23 @@ fn make_client(transport: MockTransport) -> Arc<ThoonClient<MockTransport>> {
 }
 
 #[test]
-fn lifecycle_reports_start_once_and_caches_update_check() {
+fn lifecycle_reports_start_once_under_concurrency_and_caches_update_check() {
     let transport = MockTransport::default();
     let requests = transport.requests.clone();
-    let lifecycle = DesktopLifecycle::new(make_client(transport), DesktopFramework::Slint);
+    let lifecycle = Arc::new(DesktopLifecycle::new(
+        make_client(transport),
+        DesktopFramework::Slint,
+    ));
 
-    lifecycle.on_startup().unwrap();
-    lifecycle.on_startup().unwrap(); // idempotent
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let lc = lifecycle.clone();
+        handles.push(thread::spawn(move || lc.on_startup().unwrap()));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
     assert!(lifecycle.is_started());
     assert!(!lifecycle.is_stopped());
 
@@ -85,8 +88,10 @@ fn run_guarded_reports_entry_errors() {
 
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
+    thoon_sdk::reset_panic_hook_guard();
     let out: Result<(), String> = run_guarded(&lifecycle, || Err("bad config".into()));
     std::panic::set_hook(prev);
+    thoon_sdk::reset_panic_hook_guard();
 
     assert_eq!(out, Err("bad config".into()));
     assert!(lifecycle.is_stopped());

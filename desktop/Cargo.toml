@@ -2,8 +2,13 @@
 name = "thoon-desktop"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.70"
 description = "Lifecycle, update check, and Crash Guard helpers for Rust desktop UI frameworks and CLIs."
 license = "MIT"
+repository = "https://github.com/thoon-dev/thoon-rs"
+readme = "../README.md"
+keywords = ["updater", "desktop", "crash-reporting", "telemetry"]
+categories = ["api-bindings", "development-tools"]
 
 [dependencies]
 thoon-sdk = { path = "../core" }

@@ -22,23 +22,23 @@ impl HttpTransport for RecordingTransport {
 }
 
 #[test]
-fn builds_tauri_updater_endpoint_urls() {
+fn builds_encoded_tauri_updater_endpoint_urls() {
     assert_eq!(
         tauri_updater_endpoint("acme", "desktop", "stable", None),
         "https://api.thoon.dev/u/acme/desktop/ch/stable/latest.json?platform={{target}}&arch={{arch}}&currentVersion={{current_version}}"
     );
     assert_eq!(
-        tauri_updater_endpoint("acme", "desktop", "beta", Some("https://updates.example.com/")),
-        "https://updates.example.com/u/acme/desktop/ch/beta/latest.json?platform={{target}}&arch={{arch}}&currentVersion={{current_version}}"
+        tauri_updater_endpoint("acme corp", "my/app", " ", Some("https://updates.example.com/")),
+        "https://updates.example.com/u/acme%20corp/my%2Fapp/ch/stable/latest.json?platform={{target}}&arch={{arch}}&currentVersion={{current_version}}"
     );
     assert_eq!(
-        tauri_updater_endpoint_for_feed("https://cdn.example.com/", "nightly"),
-        "https://cdn.example.com/ch/nightly/latest.json?platform={{target}}&arch={{arch}}&currentVersion={{current_version}}"
+        tauri_updater_endpoint_for_feed("https://cdn.example.com/", "nightly builds"),
+        "https://cdn.example.com/ch/nightly%20builds/latest.json?platform={{target}}&arch={{arch}}&currentVersion={{current_version}}"
     );
 }
 
 #[test]
-fn builds_headers_and_installs_panic_hook() {
+fn builds_headers_and_installs_panic_hook_once() {
     let headers = tauri_updater_headers(Some("dev-1"), Some("lic-9"));
     assert_eq!(
         headers,
@@ -53,29 +53,23 @@ fn builds_headers_and_installs_panic_hook() {
     let requests = transport.requests.clone();
     let client = Arc::new(
         ThoonClient::new(
-            ClientOptions {
-                org: "acme".into(),
-                project: "desktop".into(),
-                channel: "stable".into(),
-                current_version: "1.0.0".into(),
-                platform: Some("darwin".into()),
-                arch: Some("aarch64".into()),
-                device_id: Some("dev-1".into()),
-                license_key: None,
-                base_url: None,
-                feed_base_url: None,
-            },
+            ClientOptions::new("acme", "desktop", "1.0.0")
+                .platform("darwin")
+                .arch("aarch64")
+                .device_id("dev-1"),
             transport,
         )
         .unwrap(),
     );
 
-    // Save/restore hook around panic test so other tests are unaffected.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    install_tauri_panic_hook(client);
+    thoon_sdk::reset_panic_hook_guard();
+    assert!(install_tauri_panic_hook(client.clone()));
+    assert!(!install_tauri_panic_hook(client));
     let _ = std::panic::catch_unwind(|| panic!("tauri boom"));
     std::panic::set_hook(prev);
+    thoon_sdk::reset_panic_hook_guard();
 
     let seen = requests.lock().unwrap();
     assert_eq!(seen.len(), 1);
