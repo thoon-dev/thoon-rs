@@ -1,6 +1,6 @@
 # Thoon SDK for Rust
 
-Update checks, verified downloads, changelogs, and Crash Guard reports for Rust apps published with [Thoon](https://docs.thoon.dev). The crates have zero external runtime dependencies.
+Update checks, verified downloads, changelogs, and Crash Guard reports for Rust desktop apps, CLIs, and embedded systems published with [Thoon](https://thoon.dev). Zero external runtime dependencies.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. The crates are not on crates.io yet.
@@ -23,9 +23,7 @@ use thoon_sdk::{ChangelogOptions, ClientOptions, HttpTransport, ThoonClient, Tho
 
 fn check(transport: impl HttpTransport) -> Result<(), ThoonError> {
     let client = ThoonClient::new(
-        ClientOptions::new("acme", "desktop", "1.2.0")
-            .channel("stable")
-            .base_url("https://api.thoon.dev"),
+        ClientOptions::new("acme", "desktop", "1.2.0").channel("stable"),
         transport,
     )?;
 
@@ -55,16 +53,16 @@ fn check(transport: impl HttpTransport) -> Result<(), ThoonError> {
 ## Test
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 ```
 
 ## Other languages
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 
